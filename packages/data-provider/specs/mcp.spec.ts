@@ -50,6 +50,20 @@ describe('MCP server title validation', () => {
 });
 
 describe('MCPOptionsSchema', () => {
+  it('only accepts a bounded Retry-After budget from the operator', () => {
+    const server = { type: 'streamable-http', url: 'https://mcp.example.com/mcp' };
+    const config = { ...server, maxRetryAfterMs: 5000, maxRateLimitAttempts: 5 };
+    expect(MCPOptionsSchema.parse(config)).toMatchObject(config);
+    expect(MCPServerUserInputSchema.parse(config)).not.toHaveProperty('maxRetryAfterMs');
+    expect(MCPServerUserInputSchema.parse(config)).not.toHaveProperty('maxRateLimitAttempts');
+    for (const maxRateLimitAttempts of [0, -1, 1.5]) {
+      expect(MCPOptionsSchema.safeParse({ ...server, maxRateLimitAttempts }).success).toBe(false);
+    }
+    for (const maxRetryAfterMs of [-1, 0.5, 2_147_483_648]) {
+      expect(MCPOptionsSchema.safeParse({ ...server, maxRetryAfterMs }).success).toBe(false);
+    }
+  });
+
   it('should accept support contact in operator configuration', () => {
     const result = MCPOptionsSchema.safeParse({
       type: 'sse',

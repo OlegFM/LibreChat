@@ -1096,6 +1096,11 @@ actions:
 #   coordinated-oauth:
 #     type: streamable-http
 #     url: https://mcp.example.com/mcp
+#     # On HTTP 429, trusted Streamable HTTP servers retry read-only or idempotent tools
+#     # unless marked destructive. The defaults below apply when these settings are omitted.
+#     # maxRateLimitAttempts: 3  # Includes the initial call. Set to 1 to prevent retries.
+#     # maxRetryAfterMs: 30000  # Per response. Stop if the delay exceeds this limit or
+#     #                         # cannot fit within the remaining timeout for the whole call.
 #     requiresOAuth: true
 #     # Optional. For servers whose dynamic registration only accepts public clients.
 #     # The registered client determines subsequent token authentication.

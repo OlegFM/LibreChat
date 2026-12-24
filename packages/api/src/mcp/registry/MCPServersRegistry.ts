@@ -145,6 +145,8 @@ const ADMIN_CONFIGURABLE_FIELDS = [
   'chatMenu',
   'toolFilter',
   'omitEmptyOptionalArgs',
+  'maxRetryAfterMs',
+  'maxRateLimitAttempts',
   'serverInstructions',
   'customUserVars',
   'timeout',

@@ -8,13 +8,25 @@ import type { TurnUsage } from '~/insights/record';
 import type { MCPAgentTools } from './apps/scope';
 import type { MCPManager } from './MCPManager';
 import type { RequestBody } from '~/types';
+import { markMCPToolResultError } from './status';
 import { withMCPAgentContext } from './request';
+import { ToolRateLimitError } from './retry';
 
 type ToolInvocation = Parameters<MCPManager['callTool']>[0];
 export type AgentMCPToolInvoker = (
   manager: Pick<MCPManager, 'callTool'>,
   invocation: ToolInvocation,
 ) => ReturnType<MCPManager['callTool']>;
+
+/** Report a server limit as a failed tool result, without the agent's input-correction prompt. */
+const invokeAgentTool: AgentMCPToolInvoker = async (manager, invocation) => {
+  try {
+    return await manager.callTool(invocation);
+  } catch (error) {
+    if (!(error instanceof ToolRateLimitError)) throw error;
+    return markMCPToolResultError([error.toolMessage, undefined], true);
+  }
+};
 
 /**
  * The tools an agent has in this run. A parallel agent reaches tool loading with its saved keys
@@ -64,7 +76,7 @@ export function createAgentMCPTool<
     ...input,
     requestBody: withMCPAgentContext(input.requestBody, agentId),
     invokeTool: (manager, invocation) =>
-      manager.callTool({
+      invokeAgentTool(manager, {
         ...invocation,
         turnUsage: input.turnUsage,
         requestBody: withMCPAgentContext(invocation.requestBody, agentId),

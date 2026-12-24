@@ -366,6 +366,10 @@ const BaseOptionsSchema = z.object({
    * where `""` is a meaningful optional value.
    */
   omitEmptyOptionalArgs: z.boolean().optional(),
+  /** Total attempts including the first call when a trusted HTTP tool returns 429. Defaults to 3. */
+  maxRateLimitAttempts: z.number().int().positive().safe().optional(),
+  /** Maximum delay per Retry-After, in milliseconds. Defaults to 30 seconds. */
+  maxRetryAfterMs: z.number().int().nonnegative().max(2_147_483_647).optional(),
   /**
    * Controls server instruction behavior:
    * - undefined/not set: No instructions included (default)
@@ -693,6 +697,8 @@ const omitServerManagedFields = <T extends z.ZodObject<z.ZodRawShape>>(schema: T
     oauth_headers: true,
     toolFilter: true,
     omitEmptyOptionalArgs: true,
+    maxRetryAfterMs: true,
+    maxRateLimitAttempts: true,
     fileTransfer: true,
   });
 
