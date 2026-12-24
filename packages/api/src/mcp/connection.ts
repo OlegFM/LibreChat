@@ -67,6 +67,7 @@ import { isOAuthServer, isToolAllowed, isUserSourced } from './utils';
 import { assertToolApprovalTransportEpoch } from '~/tools/approval';
 import { reserveMCPToolsChangedRevision } from './toolsChanged';
 import { DispatchedWebSocketTransport } from './websocket';
+import { retryDelay, ToolRateLimitError } from './retry';
 import { runOutsideTracing } from '~/utils/tracing';
 import { MCPRequestQuiescedError } from './request';
 import { countCycle, releaseCycle } from './cycles';
@@ -1234,6 +1235,12 @@ export class MCPConnection extends EventEmitter {
   private toolListRefreshPromise: Promise<MCPToolsSnapshot | undefined> | null = null;
   private toolListRefreshRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private toolListRefreshEpoch = 0;
+  private retryCatalog?: {
+    epoch: number;
+    generation: number;
+    tools: ReadonlyMap<string, boolean>;
+  };
+
   private toolListRefreshSuspended = false;
   private toolListRefreshRetryExhausted = false;
   private suspendedToolListSnapshot?: MCPToolsSnapshot;
@@ -1423,6 +1430,17 @@ export class MCPConnection extends EventEmitter {
   /** Optional include/exclude tool filter configured for this server. */
   public get toolFilter(): t.MCPOptions['toolFilter'] {
     return this.options.toolFilter;
+  }
+
+  /** A reconnect or list change invalidates permission to replay an in-flight call. */
+  public get toolRetryPolicy() {
+    const catalog = this.retryCatalog;
+    if (
+      catalog?.epoch === this.toolListRefreshEpoch &&
+      catalog.generation === this.toolListChangeGeneration
+    ) {
+      return catalog;
+    }
   }
 
   /** Helper to generate consistent log prefixes */
@@ -1632,6 +1650,17 @@ export class MCPConnection extends EventEmitter {
           const error = new MCPTransportAuthenticationError(response.status);
           if (reportRejection && reauthorize) return reportRejection(error);
           throw error;
+        }
+        if (
+          response.status === 429 &&
+          currentInit.method === 'POST' &&
+          containsToolInvocation(currentInit.body)
+        ) {
+          // A redirected dispatch does not establish that the original endpoint rejected the call.
+          const delay =
+            redirects === 0 ? retryDelay(response.headers.get('retry-after')) : undefined;
+          await response.body?.cancel().catch(() => undefined);
+          throw new ToolRateLimitError(delay);
         }
         const isMethodPreservingRedirect = response.status === 307 || response.status === 308;
         const responseContext = {
@@ -2708,6 +2737,8 @@ export class MCPConnection extends EventEmitter {
     this.transportApprovalEpoch = this.currentApprovalEpoch;
 
     transport.onerror = (error) => {
+      // The request owner handles the rejection. The connection is still usable.
+      if (error instanceof ToolRateLimitError) return;
       if (this.resolveRequestHeaders && isOwnedAbortError(error, getMCPDispatchSignal())) {
         logger.debug(`${this.getLogPrefix()} Request cancelled before dispatch`);
         return;
@@ -3017,6 +3048,12 @@ export class MCPConnection extends EventEmitter {
       this.warnToolsListBudgetExceeded('time', 0);
       return { tools: [], complete: false };
     }
+    const epoch = this.toolListRefreshEpoch;
+    const generation = this.toolListChangeGeneration;
+    const retryable =
+      this.options.type === 'streamable-http' || this.options.type === 'http'
+        ? new Map<string, boolean>()
+        : undefined;
     /** Reserved before the first page so the resulting catalog can never outrank one published
      * from a `tools/list` that started later. Every app-level publisher reads its ordering off
      * the snapshot it received, which is the only way to know when the data was actually read. */
@@ -3085,7 +3122,7 @@ export class MCPConnection extends EventEmitter {
       }
 
       for (const tool of result.tools) {
-        const { readOnlyHint, destructiveHint } = tool.annotations ?? {};
+        const { readOnlyHint, destructiveHint, idempotentHint } = tool.annotations ?? {};
         hinted ||= readOnlyHint != null || destructiveHint != null;
         if (!isToolAllowed(tool.name, this.options.toolFilter)) {
           continue;
@@ -3101,12 +3138,26 @@ export class MCPConnection extends EventEmitter {
           return snapshot(true);
         }
 
+        // A duplicate name makes the server's safety claim ambiguous, even across pages.
+        retryable?.set(
+          tool.name,
+          !retryable.has(tool.name) &&
+            destructiveHint !== true &&
+            (readOnlyHint === true || idempotentHint === true),
+        );
         allTools.push(tool);
         totalBytes += toolBytes;
       }
 
       const { nextCursor } = result;
       if (nextCursor == null) {
+        if (
+          retryable &&
+          epoch === this.toolListRefreshEpoch &&
+          generation === this.toolListChangeGeneration
+        ) {
+          this.retryCatalog = { epoch, generation, tools: retryable };
+        }
         return { ...snapshot(true), ...(!hinted && { silent: true }) };
       }
 

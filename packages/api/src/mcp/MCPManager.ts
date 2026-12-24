@@ -121,6 +121,7 @@ import { MCPConnection } from './connection';
 import { isEnabled } from '~/utils/common';
 import { observeToolCall } from './usage';
 import { mcpConfig } from './mcpConfig';
+import { retryTool } from './retry';
 
 function createOboToolCallErrorMessage(
   logPrefix: string,
@@ -2328,7 +2329,7 @@ export class MCPManager extends UserConnectionManager {
           effectiveArguments = omitEmptyOptionalToolArgs(toolArguments, inputSchema);
         }
 
-        const requestTool = async () => {
+        const authorize = async () => {
           if (isScheduledMCPBearer(requestScopedConnections) && directBearerRecovery) {
             if (!scheduledBearerInvocation)
               throw new ScheduledMCPBearerError('tool_policy_denied', serverName);
@@ -2362,33 +2363,62 @@ export class MCPManager extends UserConnectionManager {
             connection!.getOAuthApprovalEpoch?.() ?? null,
             true,
           );
-          return withMCPRequestSignal(
+        };
+
+        // The typed callTool wrapper also enforces the tool's output schema and rejects
+        // task-required tools, which would turn a server response into a host-side failure.
+        const dispatch = (remaining?: number) =>
+          withMCPRequestSignal(
             options?.signal,
             (signal) =>
-              observeToolCall(turnUsage, serverName, declaredConfig, options?.signal, () =>
-                connection!.client.request(
-                  {
-                    method: 'tools/call',
-                    params: {
-                      name: toolName,
-                      arguments: effectiveArguments,
-                    },
+              connection!.client.request(
+                {
+                  method: 'tools/call',
+                  params: {
+                    name: toolName,
+                    arguments: effectiveArguments,
                   },
-                  CallToolResultSchema,
-                  {
-                    timeout: connection!.timeout,
-                    resetTimeoutOnProgress: true,
-                    ...options,
-                    signal,
-                  },
-                ),
+                },
+                CallToolResultSchema,
+                {
+                  timeout: connection!.timeout,
+                  resetTimeoutOnProgress: true,
+                  ...options,
+                  ...(remaining != null && { timeout: remaining, maxTotalTimeout: remaining }),
+                  signal,
+                },
               ),
             isScheduledMCPBearer(requestScopedConnections) && directBearerRecovery,
           );
+
+        const requestTool = async () => {
+          await authorize();
+          return observeToolCall(turnUsage, serverName, declaredConfig, options?.signal, () => {
+            // Only operator-configured servers can authorize replays through their annotations.
+            const policy = connection!.toolRetryPolicy;
+            if (
+              (declaredConfig.source !== 'yaml' && declaredConfig.source !== 'config') ||
+              !policy?.tools.get(toolName)
+            ) {
+              return dispatch();
+            }
+            return retryTool(
+              dispatch,
+              declaredConfig,
+              { timeout: connection!.timeout, ...options },
+              authorize,
+              () => {
+                const current = connection!.toolRetryPolicy;
+                return (
+                  current?.epoch === policy.epoch &&
+                  current.generation === policy.generation &&
+                  current.tools.get(toolName) === true
+                );
+              },
+            );
+          });
         };
 
-        // Deliberately use `request`: the typed wrapper also enforces the tool's output schema and
-        // rejects task-required tools, which would turn a server response into a host-side failure.
         const requestedCredentialSetId = connection.getOAuthCredentialSetId?.();
         let result: Awaited<ReturnType<typeof requestTool>>;
         try {
